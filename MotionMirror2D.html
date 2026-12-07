@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>MotionMirror 2D</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1119;--panel:#171e2a;--line:#293447;--cyan:#58d6ff;--muted:#a8b3c4}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f4f7fb;font:15px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;padding:16px}
+main{max-width:1000px;margin:auto}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}h1{font-size:22px;margin:0}.sub,.hint{color:var(--muted);font-size:12px}.status{font-size:12px;display:flex;align-items:center;gap:7px}.dot{width:8px;height:8px;border-radius:50%;background:#888}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;min-width:0}.label{padding:10px 12px;font-size:11px;font-weight:700;letter-spacing:.08em;color:var(--muted)}.view{position:relative;aspect-ratio:4/3;background:#101722}.view canvas{width:100%;height:100%;display:block}.placeholder{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:var(--muted);font-size:13px;padding:20px}.controls{display:flex;gap:10px;margin:12px 0}.btn{border:1px solid var(--line);border-radius:11px;background:#202b3b;color:white;padding:12px 16px;font-size:14px;font-weight:650;flex:1}.primary{background:#147da4;border-color:#147da4}.btn:disabled{opacity:.45}.settings{padding:14px;margin-top:12px}.setting{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:12px 0;font-size:14px}.setting input[type=range]{width:48%}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}.stat{padding:12px}.stat small{display:block;color:var(--muted);font-size:11px}.stat strong{font-size:21px}.hint{line-height:1.5;margin-top:12px}video{display:none}
+@media(max-width:600px){body{padding:10px}.grid{gap:7px}.label{padding:8px;font-size:10px}.controls{gap:7px}.btn{padding:12px 8px;font-size:13px}.setting{font-size:13px}.stats{gap:7px}.stat{padding:9px}.stat strong{font-size:18px}}
+</style>
+</head>
+<body>
+<main>
+<header class="top"><div><h1>MotionMirror <span style="color:var(--cyan)">2D</span></h1><div class="sub">Live body tracking · stickman mirror</div></div><div class="status"><span class="dot" id="dot"></span><span id="status">Offline</span></div></header>
+<div class="grid">
+<section class="panel"><div class="label">CAMERA FEED</div><div class="view"><video id="video" playsinline muted></video><canvas id="camera"></canvas><div class="placeholder" id="cameraPH">Camera feed will appear here</div></div></section>
+<section class="panel"><div class="label">STICKMAN OUTPUT</div><div class="view"><canvas id="stick"></canvas><div class="placeholder" id="stickPH">Waiting for movement</div></div></section>
+</div>
+<div class="controls"><button class="btn primary" id="start">Start tracking</button><button class="btn" id="stop" disabled>Stop</button></div>
+<section class="panel settings">
+<strong>Tracking settings</strong>
+<label class="setting"><span>Smoothing</span><input id="smooth" type="range" min="0" max="95" value="72"><b id="smoothVal">72%</b></label>
+<label class="setting"><span>Stickman size</span><input id="size" type="range" min="60" max="150" value="100"><b id="sizeVal">100%</b></label>
+<label class="setting"><span>Show joint points</span><input id="joints" type="checkbox" checked></label>
+<label class="setting"><span>Mirror camera</span><input id="mirror" type="checkbox" checked></label>
+</section>
+<div class="stats"><section class="panel stat"><small>FPS</small><strong id="fps">0</strong></section><section class="panel stat"><small>POSE</small><strong id="pose">—</strong></section><section class="panel stat"><small>JOINTS</small><strong id="count">0</strong></section></div>
+<p class="hint" id="message">Tap Start tracking and allow camera access. Keep your full body in view. Video is processed in this browser session and is not recorded or saved by this page.</p>
+</main>
+<script type="module">
+import {FilesetResolver,PoseLandmarker} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+const $=id=>document.getElementById(id),video=$('video'),cam=$('camera'),stick=$('stick'),cc=cam.getContext('2d'),sc=stick.getContext('2d');
+let stream=null,model=null,raf=0,running=false,lastVideoTime=-1,smoothed=null,lastFps=0,frames=0;
+const edges=[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[27,29],[29,31],[27,31],[24,26],[26,28],[28,30],[30,32],[28,32],[0,1],[1,2],[2,3],[3,7],[0,4],[4,5],[5,6],[6,8],[0,9],[9,10]];
+function resize(){for(const c of [cam,stick]){const r=c.getBoundingClientRect(),d=Math.min(devicePixelRatio||1,2);c.width=Math.max(1,Math.round(r.width*d));c.height=Math.max(1,Math.round(r.height*d));}}
+function setStatus(t,on){$('status').textContent=t;$('dot').style.background=on?'#26c281':'#888';}
+function drawCamera(){const w=cam.width,h=cam.height;cc.fillStyle='#101722';cc.fillRect(0,0,w,h);if(video.readyState>=2){let s=Math.max(w/video.videoWidth,h/video.videoHeight),dw=video.videoWidth*s,dh=video.videoHeight*s;cc.save();cc.translate(w/2,h/2);if($('mirror').checked)cc.scale(-1,1);cc.drawImage(video,-dw/2,-dh/2,dw,dh);cc.restore();}}
+function drawPose(raw){
+ const alpha=1-Number($('smooth').value)/100;
+ if(!smoothed||smoothed.length!==raw.length)smoothed=raw.map(p=>({...p}));
+ else raw.forEach((p,i)=>{if(p.visibility>.25){smoothed[i].x+=(p.x-smoothed[i].x)*alpha;smoothed[i].y+=(p.y-smoothed[i].y)*alpha;smoothed[i].visibility=p.visibility;}else smoothed[i].visibility=0;});
+ const pts=smoothed,valid=pts.filter(p=>p.visibility>.25),w=stick.width,h=stick.height;
+ sc.fillStyle='#101722';sc.fillRect(0,0,w,h);$('count').textContent=valid.length;
+ $('pose').textContent=valid.length>15?'Detected':'Searching';
+ if(valid.length<10)return;
+ const minX=Math.min(...valid.map(p=>p.x)),maxX=Math.max(...valid.map(p=>p.x)),minY=Math.min(...valid.map(p=>p.y)),maxY=Math.max(...valid.map(p=>p.y)),cx=(minX+maxX)/2,cy=(minY+maxY)/2;
+ const fit=Math.min(w*.67/Math.max(maxX-minX,.2),h*.78/Math.max(maxY-minY,.3))*Number($('size').value)/100;
+ const point=i=>({x:w/2+(( $('mirror').checked?1-pts[i].x:pts[i].x)-cx)*fit,y:h*.48+(pts[i].y-cy)*fit});
+ sc.lineWidth=Math.max(3,w*.012);sc.lineCap='round';sc.lineJoin='round';sc.strokeStyle='#58d6ff';sc.shadowColor='#58d6ff';sc.shadowBlur=8;
+ for(const [a,b] of edges){if(pts[a].visibility<=.25||pts[b].visibility<=.25)continue;let A=point(a),B=point(b);sc.beginPath();sc.moveTo(A.x,A.y);sc.lineTo(B.x,B.y);sc.stroke();}
+ sc.shadowBlur=0;if($('joints').checked){for(let i=0;i<pts.length;i++){if(pts[i].visibility<=.25)continue;let p=point(i);sc.beginPath();sc.arc(p.x,p.y,Math.max(3,w*.009),0,Math.PI*2);sc.fillStyle='#f5fbff';sc.fill();}}
+}
+async function start(){
+ $('start').disabled=true;$('message').textContent='Requesting camera permission…';
+ try{
+  if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera access is unavailable. Make sure this page is opened from an HTTPS website in Safari.');
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:640},height:{ideal:480}}});
+  video.srcObject=stream;await video.play();
+  $('message').textContent='Loading pose detection model…';
+  const vision=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  model=await PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',delegate:'CPU'},runningMode:'VIDEO',numPoses:1,minPoseDetectionConfidence:.5,minPosePresenceConfidence:.5,minTrackingConfidence:.5});
+  resize();running=true;lastVideoTime=-1;smoothed=null;$('cameraPH').hidden=true;$('stickPH').hidden=true;$('stop').disabled=false;setStatus('Tracking',true);$('message').textContent='Move into view. Keep your full body visible for best results.';loop();
+ }catch(e){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;$('start').disabled=false;setStatus('Offline',false);$('message').textContent='Could not start: '+e.message;}
+}
+function loop(){if(!running)return;if(video.readyState>=2){drawCamera();if(video.currentTime!==lastVideoTime){lastVideoTime=video.currentTime;try{const result=model.detectForVideo(video,performance.now());if(result.landmarks?.length)drawPose(result.landmarks[0]);else{$('pose').textContent='Searching';$('count').textContent='0';sc.clearRect(0,0,stick.width,stick.height);}}catch(e){$('message').textContent='Tracking error: '+e.message;}}}
+ frames++;let now=performance.now();if(now-lastFps>1000){$('fps').textContent=frames;frames=0;lastFps=now;}raf=requestAnimationFrame(loop);}
+function stop(){running=false;cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;model?.close();model=null;smoothed=null;cc.clearRect(0,0,cam.width,cam.height);sc.clearRect(0,0,stick.width,stick.height);$('cameraPH').hidden=false;$('stickPH').hidden=false;$('start').disabled=false;$('stop').disabled=true;$('fps').textContent='0';$('pose').textContent='—';$('count').textContent='0';setStatus('Offline',false);$('message').textContent='Stopped. Tap Start tracking to begin again.';}
+$('start').addEventListener('click',start);$('stop').addEventListener('click',stop);
+$('smooth').addEventListener('input',()=>$('smoothVal').textContent=$('smooth').value+'%');
+$('size').addEventListener('input',()=>$('sizeVal').textContent=$('size').value+'%');
+new ResizeObserver(resize).observe(document.querySelector('main'));resize();
+</script>
+</body></html>
